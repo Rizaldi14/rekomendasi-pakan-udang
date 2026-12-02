@@ -1,120 +1,134 @@
-"""Pra-pemrosesan, model XGBoost, dan sistem fuzzy Mamdani (sama dengan Google Colab)."""
-import json
-from pathlib import Path
+"""
+Modul pra-pemrosesan, model XGBoost, dan sistem fuzzy (Mamdani).
+Isinya sama dengan bagian 3.3, 4.1, dan 4.2 pada notebook Google Colab,
+sehingga hasil di aplikasi identik dengan hasil di Colab.
 
+Format day to day: data harian hari ke-d dipakai untuk memprediksi pakan
+hari ke-(d+1). Tidak ada fitur lag dan tidak ada horizon t+2 dan seterusnya.
+"""
+import os
 import numpy as np
 import pandas as pd
 from xgboost import XGBRegressor
 
-BASE = Path(__file__).parent
-FITUR_LAMA = ['DOC', 'MBW', 'Size', 'Biomassa', 'Luas', 'pH_Pagi', 'pH_Siang', 'Suhu_Pagi', 'Suhu_Siang']
+FITUR = ["DOC", "MBW", "Size", "Biomassa", "Luas",
+         "pH_Pagi", "pH_Siang", "Suhu_Pagi", "Suhu_Siang"]
+KOLOM_MASUKAN = ["Pond"] + FITUR + ["Persen_Panen_Target"]
+LUAS_POND = {2: 2500.0, 4: 2500.0, 7: 2500.0, 8: 2500.0, 9: 1225.0}
 
+# Rentang yang dianggap wajar (berdasarkan data lima kolam sampel)
+BATAS = {
+    "DOC": (30, 150), "MBW": (1, 40), "Size": (20, 1000), "Biomassa": (10, 20000),
+    "Luas": (100, 20000), "pH_Pagi": (5.5, 10), "pH_Siang": (5.5, 10),
+    "Suhu_Pagi": (20, 36), "Suhu_Siang": (20, 36), "Persen_Panen_Target": (0, 100),
+}
 
-def _baca_fitur():
-    """Daftar fitur dibaca dari metadata model, sehingga model dengan/tanpa 'Pakan' sama-sama didukung."""
-    try:
-        with open(BASE / 'model_xgb' / 'metadata.json', encoding='utf-8') as f:
-            return json.load(f)['fitur']
-    except Exception:
-        return FITUR_LAMA
+# ------------------------------------------------------------------ model
+def muat_model(folder=None):
+    folder = folder or os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_xgb")
+    model = XGBRegressor()
+    model.load_model(os.path.join(folder, "model_pakan.json"))
+    return model
 
+# ------------------------------------------------------- validasi & fitur
+def validasi(df):
+    """Mengembalikan daftar pesan kesalahan (kosong bila data valid)."""
+    pesan = []
+    hilang = [k for k in KOLOM_MASUKAN if k not in df.columns]
+    if hilang:
+        return ["Kolom tidak ditemukan: " + ", ".join(hilang)]
+    if df.empty:
+        return ["Data kosong."]
+    for i, baris in df.reset_index(drop=True).iterrows():
+        for k in KOLOM_MASUKAN:
+            v = baris[k]
+            if pd.isna(v):
+                pesan.append(f"Baris {i + 1}: kolom {k} kosong.")
+                continue
+            if k in BATAS:
+                lo, hi = BATAS[k]
+                if not (lo <= float(v) <= hi):
+                    pesan.append(f"Baris {i + 1}: {k} = {v} di luar rentang {lo} sampai {hi}.")
+    return pesan
 
-FITUR = _baca_fitur()
-HORIZON = list(range(1, 8))
+def buat_fitur(df):
+    """Membentuk fitur model. Kepadatan tebar (Biomassa / Luas) dihitung untuk
+    keperluan tampilan saja; model memakai sembilan fitur pada FITUR."""
+    d = df.copy()
+    d["Kepadatan_Tebar"] = d["Biomassa"].astype(float) / d["Luas"].astype(float)
+    return d[FITUR].astype(float), d
 
-# Rentang kewajaran masukan (Tabel 4.18)
-RENTANG = {'DOC': (30, 150, 'DOC'), 'MBW': (0.5, 40, 'MBW'), 'Size': (10, 700, 'Size'),
-           'Biomassa': (50, 10000, 'Biomassa'), 'Luas': (500, 10000, 'Luas kolam'),
-           'pH_Pagi': (6.5, 9.5, 'pH pagi'), 'pH_Siang': (6.5, 9.5, 'pH siang'),
-           'Suhu_Pagi': (22, 34, 'Suhu pagi'), 'Suhu_Siang': (22, 36, 'Suhu siang'),
-           'Pakan': (1, 500, 'Pakan hari ini')}
-KOLOM_BERKAS = ['Pond'] + FITUR
+def prediksi_xgb(model, df):
+    X, _ = buat_fitur(df)
+    return model.predict(X)
 
+# ------------------------------------------------------------------ fuzzy
+def trapmf(x, a, b, c, d):
+    x = np.asarray(x, dtype=float)
+    naik = (x - a) / (b - a) if b > a else (x >= a).astype(float)
+    turun = (d - x) / (d - c) if d > c else (x <= d).astype(float)
+    return np.clip(np.minimum(naik, turun), 0, 1)
 
-def _fmt(v):
-    return f'{v:g}'.replace('.', ',') if not float(v).is_integer() else f'{int(v)}'
+def trimf(x, a, b, c):
+    return trapmf(x, a, b, b, c)
 
+MF_PANEN = {"KECIL": lambda x: trimf(x, 0, 10, 20),
+            "SEDANG": lambda x: trimf(x, 15, 30, 45),
+            "BESAR": lambda x: trapmf(x, 40, 60, 100, 100)}
+MF_PRED = {"RENDAH": lambda x: trimf(x, 0, 55, 75),
+           "NORMAL": lambda x: trimf(x, 65, 90, 115),
+           "TINGGI": lambda x: trapmf(x, 105, 125, 200, 200)}
+X_OUT = np.arange(0.40, 1.0 + 1e-9, 0.001)
+MF_OUT = {"PK": trimf(X_OUT, 0.80, 0.90, 1.00),
+          "PM": trimf(X_OUT, 0.60, 0.725, 0.85),
+          "PB": trapmf(X_OUT, 0.40, 0.45, 0.60, 0.65)}
+NAMA_OUT = {"PK": "Penurunan Kecil", "PM": "Penurunan Sedang", "PB": "Penurunan Besar"}
+ATURAN = [("RENDAH", "KECIL", "PK"), ("RENDAH", "SEDANG", "PM"), ("RENDAH", "BESAR", "PB"),
+          ("NORMAL", "KECIL", "PK"), ("NORMAL", "SEDANG", "PM"), ("NORMAL", "BESAR", "PB"),
+          ("TINGGI", "KECIL", "PM"), ("TINGGI", "SEDANG", "PB"), ("TINGGI", "BESAR", "PB")]
 
-def validasi(nilai: dict, panen: float):
-    """Mengembalikan daftar pesan kesalahan (kosong bila semua masukan wajar)."""
-    err = []
-    for k, (lo, hi, nama) in RENTANG.items():
-        if k not in FITUR:
-            continue
-        v = nilai.get(k)
-        if v is None or (isinstance(v, float) and np.isnan(v)):
-            err.append(f'{nama} tidak boleh kosong.')
-        elif not (lo <= v <= hi):
-            err.append(f'{nama} = {_fmt(v)} di luar rentang yang diizinkan ({_fmt(lo)}–{_fmt(hi)}).')
-    if not (0 <= panen <= 100):
-        err.append(f'Persentase panen parsial = {_fmt(panen)} di luar rentang yang diizinkan (0–100).')
-    return err
+def hitung_fuzzy(prediksi_kg, persen_panen):
+    """Inferensi Mamdani. Mengembalikan faktor koreksi beserta rincian
+    (derajat keanggotaan, aturan aktif, dan kurva agregat) agar dapat ditelusuri."""
+    x_pred = float(np.clip(prediksi_kg, 0, 200))
+    x_panen = float(np.clip(persen_panen, 0, 100))
+    mu_pred = {k: float(f(x_pred)) for k, f in MF_PRED.items()}
+    mu_panen = {k: float(f(x_panen)) for k, f in MF_PANEN.items()}
+    agregat = np.zeros_like(X_OUT)
+    aturan = []
+    for no, (p, n, out) in enumerate(ATURAN, 1):
+        alpha = min(mu_pred[p], mu_panen[n])                       # AND = MIN
+        aturan.append({"Aturan": f"R{no}", "Jika prediksi": p, "dan panen": n,
+                       "Maka": NAMA_OUT[out], "alpha": alpha, "aktif": alpha > 0})
+        agregat = np.maximum(agregat, np.minimum(alpha, MF_OUT[out]))  # agregasi = MAX
+    if agregat.sum() == 0:
+        faktor = 1.0
+    else:
+        faktor = float((X_OUT * agregat).sum() / agregat.sum())    # Centroid of Area
+    return {"faktor": faktor, "mu_pred": mu_pred, "mu_panen": mu_panen,
+            "aturan": aturan, "agregat": agregat}
 
-
-def muat_model():
-    ms = {}
-    for h in HORIZON:
-        m = XGBRegressor()
-        m.load_model(BASE / 'model_xgb' / f'xgb_t{h}.json')
-        ms[h] = m
-    return ms
-
-
-def prediksi_7_hari(model, nilai: dict):
-    x = pd.DataFrame([[float(nilai[k]) for k in FITUR]], columns=FITUR)
-    return {h: float(model[h].predict(x)[0]) for h in HORIZON}
-
-
-# ------------------------------------------------------------------ Fuzzy Mamdani (CoA)
-Z = np.linspace(0.40, 1.00, 601)
-
-
-def tri(x, a, b, c):
-    return np.maximum(0, np.minimum((x - a) / (b - a), (c - x) / (c - b)))
-
-
-def bahu(x, a, b):
-    return np.clip((x - a) / (b - a), 0, 1)
-
-
-MU_PK = tri(Z, 0.80, 0.90, 1.00)
-MU_PM = tri(Z, 0.60, 0.725, 0.85)
-MU_PB = np.maximum(0, np.minimum(np.minimum((Z - 0.40) / 0.05, 1), (0.65 - Z) / 0.05))
-
-# R1..R9: (prediksi, panen, keluaran)
-ATURAN = [('RENDAH', 'KECIL', 'PK'), ('RENDAH', 'SEDANG', 'PM'), ('RENDAH', 'BESAR', 'PB'),
-          ('NORMAL', 'KECIL', 'PK'), ('NORMAL', 'SEDANG', 'PM'), ('NORMAL', 'BESAR', 'PB'),
-          ('TINGGI', 'KECIL', 'PM'), ('TINGGI', 'SEDANG', 'PB'), ('TINGGI', 'BESAR', 'PB')]
-
-
-def derajat(prediksi, panen):
-    pan = dict(KECIL=float(tri(panen, 0, 10, 20)), SEDANG=float(tri(panen, 15, 30, 45)), BESAR=float(bahu(panen, 40, 60)))
-    pre = dict(RENDAH=float(tri(prediksi, 0, 55, 75)), NORMAL=float(tri(prediksi, 65, 90, 115)), TINGGI=float(bahu(prediksi, 105, 125)))
-    return pre, pan
-
-
-def aturan_aktif(prediksi, panen):
-    pre, pan = derajat(prediksi, panen)
-    return [(i + 1, a, b, o, min(pre[a], pan[b])) for i, (a, b, o) in enumerate(ATURAN) if min(pre[a], pan[b]) > 0]
-
-
-def faktor_koreksi(prediksi, panen):
-    pre, pan = derajat(prediksi, panen)
-    alpha = {'PK': 0.0, 'PM': 0.0, 'PB': 0.0}
-    for a, b, o in ATURAN:
-        alpha[o] = max(alpha[o], min(pre[a], pan[b]))
-    if sum(alpha.values()) == 0:
+def faktor_koreksi(prediksi_kg, persen_panen):
+    """Faktor koreksi; bernilai 1 bila hari target tidak direncanakan panen parsial."""
+    if persen_panen is None or persen_panen <= 0:
         return 1.0
-    agregat = np.maximum.reduce([np.minimum(alpha['PK'], MU_PK), np.minimum(alpha['PM'], MU_PM), np.minimum(alpha['PB'], MU_PB)])
-    return float((Z * agregat).sum() / agregat.sum())
+    return hitung_fuzzy(prediksi_kg, persen_panen)["faktor"]
 
-
-def agregasi(prediksi, panen):
-    """Untuk visualisasi: kekuatan tiap keluaran (alpha) dan kurva keluaran hasil agregasi (MAX)."""
-    pre, pan = derajat(prediksi, panen)
-    alpha = {'PK': 0.0, 'PM': 0.0, 'PB': 0.0}
-    for a, b, o in ATURAN:
-        alpha[o] = max(alpha[o], min(pre[a], pan[b]))
-    agregat = np.maximum.reduce([np.minimum(alpha['PK'], MU_PK), np.minimum(alpha['PM'], MU_PM),
-                                 np.minimum(alpha['PB'], MU_PB)])
-    return alpha, agregat
+# ------------------------------------------------------------ rekomendasi
+def rekomendasi(model, df):
+    """Satu baris masukan (data hari ke-d) menghasilkan satu rekomendasi pakan hari ke-(d+1)."""
+    d = df.reset_index(drop=True).copy()
+    d["Pred_XGBoost"] = prediksi_xgb(model, d)
+    d["Faktor_Koreksi"] = [faktor_koreksi(p, s) for p, s in zip(d.Pred_XGBoost, d.Persen_Panen_Target)]
+    d["Pakan_Akhir"] = d.Pred_XGBoost * d.Faktor_Koreksi
+    hasil = pd.DataFrame({
+        "Pond": d["Pond"].astype(int),
+        "DOC_Masukan": d["DOC"].astype(int),
+        "DOC_Target": d["DOC"].astype(int) + 1,
+        "Persen_Panen_Target": d["Persen_Panen_Target"].astype(float),
+        "Pred_XGBoost_kg": d["Pred_XGBoost"].round(2),
+        "Faktor_Koreksi": d["Faktor_Koreksi"].round(5),
+        "Pakan_Akhir_kg": d["Pakan_Akhir"].round(2),
+    })
+    hasil["Selisih_kg"] = (hasil["Pakan_Akhir_kg"] - hasil["Pred_XGBoost_kg"]).round(2) + 0.0
+    return hasil, d
